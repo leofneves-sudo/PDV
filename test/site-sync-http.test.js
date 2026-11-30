@@ -7,7 +7,7 @@ const {DEFAULT_URL}=require('../site-catalog');
 test('HTTP agenda consultas, altera estoque por diferenças e protege configuração e execução',{timeout:20000},async t=>{
   const seed=`const browser=require('./site-browser');browser.createPageReader=()=>({async read(url){
     const target=new URL(url);if(target.searchParams.get('fixture_error'))throw Error('HTTP 403 de teste');
-    return '<div class="card-item"><div class="card-desc"><div class="title"><a href="/?view=ecom/item&card=77111">Produto da rotina</a></div><div class="qty"><span>'+(target.searchParams.get('fixture_stock') || '10')+'</span></div><div class="price"><span class="align-price">R$ 20,00</span></div></div></div>';
+    return '<div class="card-item"><div class="card-desc"><div class="title"><a href="/?view=ecom/item&card=77111">Produto da rotina</a></div><div class="qty"><span>'+(target.searchParams.get('fixture_stock') || '10')+'</span></div><div class="price"><span class="align-price">R$ '+(target.searchParams.get('fixture_price') || '20,00')+'</span></div></div></div>';
   },async close(){}});require('./server');`;
   const child=spawn(process.execPath,['-e',seed],{windowsHide:true,env:{...process.env,PDV_DB:':memory:',PDV_HOST:'127.0.0.1',PDV_PORT:'0',PDV_ORIGIN:'',PDV_TLS_CERT:'',PDV_TLS_KEY:'',PDV_BACKUP_MINUTES:'0'},stdio:['ignore','pipe','pipe']});
   const exited=once(child,'exit');let output='',errors='';child.stderr.on('data',chunk=>errors+=chunk);
@@ -37,6 +37,11 @@ test('HTTP agenda consultas, altera estoque por diferenças e protege configura�
   await admin('site-sync/save',{id:config.id,url:DEFAULT_URL+'&fixture_stock=9'});
   state=await waitFor(data=>data.runs[0]?.status==='success' && data.runs[0]?.updated===1);
   assert.equal((await admin('products'))[0].stock,7);
+  await admin('site-sync/save',{id:config.id,url:DEFAULT_URL+'&fixture_stock=9&fixture_price=25,50'});
+  state=await waitFor(data=>data.runs[0]?.status==='success' && data.runs[0]?.report?.price_updated===1);
+  const repriced=(await admin('products'))[0];assert.equal(repriced.price,2550);assert.equal(repriced.stock,7);
+  assert.equal(state.runs[0].report.stock_updated,0);assert.equal(state.runs[0].report.changes[0].price_before,2000);
+  assert.equal(state.runs[0].report.changes[0].price_after,2550);
   await admin('site-sync/save',{id:config.id,url:DEFAULT_URL+'&fixture_error=1'});
   await waitFor(data=>data.runs[0]?.status==='error');assert.equal((await admin('products'))[0].stock,7);
   await admin('site-sync/save',{id:config.id,enabled:false});

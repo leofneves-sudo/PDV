@@ -162,7 +162,7 @@ a {color:var(--blue-dark)}
 .site-sync-status.success {color:var(--green)}
 .site-sync-history {padding:.8rem 0;border-bottom:1px solid var(--line)}
 .site-sync-history summary {cursor:pointer;min-height:44px}
-.site-sync-history table {min-width:620px}
+.site-sync-history table {min-width:850px}
 .site-sync-issues {padding-left:1.25rem;font-size:.88rem;color:var(--red)}
 .site-import-panel>summary {cursor:pointer;min-height:44px;font-weight:650}
 .site-import-footer {justify-content:flex-end}

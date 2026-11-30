@@ -10,7 +10,7 @@ const {DEFAULT_URL}=require('../site-catalog');
 const output=resolve('test-output/site-sync');fs.mkdirSync(output,{recursive:true});
 async function launch() {
   const seed=`const browser=require('./site-browser');browser.createPageReader=()=>({async read(url){await new Promise(resolve=>setTimeout(resolve,400));const target=new URL(url);
-    return '<div class="card-item"><div class="card-desc"><div class="title"><a href="/?view=ecom/item&card=88871">Produto acompanhado</a></div><div class="qty"><span>'+(target.searchParams.get('fixture_stock') || '10')+'</span></div><div class="price"><span class="align-price">R$ 20,00</span></div></div></div>';
+    return '<div class="card-item"><div class="card-desc"><div class="title"><a href="/?view=ecom/item&card=88871">Produto acompanhado</a></div><div class="qty"><span>'+(target.searchParams.get('fixture_stock') || '10')+'</span></div><div class="price"><span class="align-price">R$ '+(target.searchParams.get('fixture_price') || '20,00')+'</span></div></div></div>';
   },async close(){}});require('./server');`;
   const child=spawn(process.execPath,['-e',seed],{windowsHide:true,env:{...process.env,PDV_DB:':memory:',PDV_HOST:'127.0.0.1',PDV_PORT:'0',PDV_ORIGIN:'',PDV_TLS_CERT:'',PDV_TLS_KEY:'',PDV_BACKUP_MINUTES:'0'},stdio:['ignore','pipe','pipe']});
   const exited=once(child,'exit');let log='',errors='';child.stderr.on('data',chunk=>errors+=chunk);
@@ -49,13 +49,23 @@ async function api(context,url,path,data,status=200) {
     checks.push('Configuração, links e histórico funcionam em 320, 390, 768 e 1366 px.');
     await api(context,server.url,'products/'+id+'/stock',{delta:-2,reason:'Venda local de teste',request_id:'venda-local-teste-sync-123'});
     await card.getByRole('button',{name:'Editar',exact:true}).click();
-    await page.getByLabel('Link para acompanhar',{exact:true}).fill(DEFAULT_URL+'&fixture_stock=9');
+    await page.getByLabel('Link para acompanhar',{exact:true}).fill(DEFAULT_URL+'&fixture_stock=9&fixture_price=25,50');
     await page.getByRole('button',{name:'Salvar alterações',exact:true}).click();
     for(let attempt=0;attempt<100;attempt++){products=await api(context,server.url,'products');if(products[0].stock===7)break;await delay(50);}
-    assert.equal(products[0].stock,7);
+    assert.equal(products[0].stock,7);assert.equal(products[0].price,2550);
     const history=await api(context,server.url,'site-sync/list');
     assert.equal(history.runs[0].report.changes[0].before,8);assert.equal(history.runs[0].report.changes[0].after,7);
+    assert.equal(history.runs[0].report.changes[0].price_before,2000);assert.equal(history.runs[0].report.changes[0].price_after,2550);
     checks.push('Nova consulta aplica a diferença do site sobre o saldo atual, preservando a baixa de venda do PDV.');
+    await card.getByText(/1 estoque\(s\) e 1 preço\(s\) atualizado/).waitFor();
+    await page.locator('.site-sync-history').first().locator('summary').click();
+    await page.getByRole('columnheader',{name:'Preço antes',exact:true}).first().waitFor();
+    const priceCells=page.locator('.site-sync-history').first().locator('tbody tr').first().locator('td');
+    assert.match(await priceCells.nth(5).textContent(),/20,00/);assert.match(await priceCells.nth(6).textContent(),/25,50/);
+    await page.screenshot({path:join(output,'precos-computador.png')});
+    await page.setViewportSize({width:390,height:1000});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.screenshot({path:join(output,'precos-celular.png')});await page.setViewportSize({width:1366,height:1000});
+    checks.push('Preço acompanha o site e o histórico mostra os valores anterior e novo no computador e no celular.');
     await card.getByRole('button',{name:'Pausar',exact:true}).click();await card.locator('.site-sync-status.paused').waitFor();
     assert.equal(await card.getByRole('button',{name:'Verificar agora',exact:true}).isDisabled(),true);
     await page.getByLabel('Nome do acompanhamento',{exact:true}).fill('Rascunho preservado');

@@ -6,6 +6,8 @@ const {join,resolve}=require('node:path');
 const {spawn}=require('node:child_process');
 const {setTimeout:delay}=require('node:timers/promises');
 const {chromium}=require('playwright-core');
+const {createRequestPool}=require('./site-request-pool');
+const catalogRequests=createRequestPool();
 const {storeUrl,imageUrl,parsePage,sameListing,sameProduct}=require('./site-catalog');
 const pageReady=(parsed,url,options={})=>options.productDetails?
   parsed.rows.some(row=>sameProduct(url,row.url) && row.price!=null && row.stock!=null):parsed.rows.length>0 || options.allowEmpty===true && parsed.listing;
@@ -31,22 +33,27 @@ async function publicHost(hostname) {
 async function download(urlValue,{image=false,signal,redirects=0}={}) {
   const url=image?new URL(imageUrl(urlValue,urlValue) || 'invalid:'):storeUrl(urlValue);
   if(url.protocol!=='https:') throw Error('Endereço de imagem não permitido.');
-  const address=await publicHost(url.hostname);
-  const combined=AbortSignal.any([signal || new AbortController().signal,AbortSignal.timeout(image?7000:20000)]);
-  const result=await new Promise((resolve,reject)=>{
-    const request=https.get(url,{signal:combined,headers:{'User-Agent':'LastPlacePDV/1.0 (importacao de catalogo)','Accept-Encoding':'identity'},
-      lookup:(_host,options,callback)=>callback(null,options?.all?[address]:address.address,address.family)},response=>{
-      const chunks=[];let size=0;
-      response.on('data',chunk=>{
-        size+=chunk.length;
-        if(size>(image?800000:8*1024*1024)) response.destroy(Error('O arquivo do site excede o tamanho permitido.'));
-        else chunks.push(chunk);
+  async function request() {
+    const address=await publicHost(url.hostname);
+    const combined=AbortSignal.any([signal || new AbortController().signal,AbortSignal.timeout(image?7000:20000)]);
+    const result=await new Promise((resolve,reject)=>{
+      const request=https.get(url,{signal:combined,headers:{'User-Agent':'LastPlacePDV/1.0 (importacao de catalogo)','Accept-Encoding':'identity'},
+        lookup:(_host,options,callback)=>callback(null,options?.all?[address]:address.address,address.family)},response=>{
+        const chunks=[];let size=0;
+        response.on('data',chunk=>{
+          size+=chunk.length;
+          if(size>(image?800000:8*1024*1024)) response.destroy(Error('O arquivo do site excede o tamanho permitido.'));
+          else chunks.push(chunk);
+        });
+        response.on('end',()=>resolve({status:response.statusCode,headers:response.headers,body:Buffer.concat(chunks)}));
+        response.on('error',reject);
       });
-      response.on('end',()=>resolve({status:response.statusCode,headers:response.headers,body:Buffer.concat(chunks)}));
-      response.on('error',reject);
+      request.on('error',reject);
     });
-    request.on('error',reject);
-  });
+    if(!image && result.status===429)catalogRequests.cooldown(retryAfterMs(result.headers['retry-after']));
+    return result;
+  }
+  const result=image?await request():await catalogRequests.run(request,{signal});
   if([301,302,303,307,308].includes(result.status)) {
     if(redirects>=3 || !result.headers.location) throw Error('O site redirecionou muitas vezes.');
     const next=new URL(result.headers.location,url);
@@ -141,11 +148,21 @@ class CatalogBrowser {
     } else if(this.child && this.child.exitCode===null) this.child.kill();
   }
 }
-function createPageReader({directory,signal,onWaiting,headless=false,allowTestUrl=false,downloadPage=download,wait=delay,interactive=true}={}) {
-  let browser;
+function createPageReader({directory,signal,onWaiting,headless=false,allowTestUrl=false,downloadPage=download,wait=delay,interactive=true,
+  browserFactory=options=>new CatalogBrowser(options)}={}) {
+  let browser,browserRequested=false,browserQueue=Promise.resolve();
+  function readBrowser(url,options) {
+    browserRequested=true;
+    const result=browserQueue.then(async()=>{
+      signal?.throwIfAborted();
+      browser ||= browserFactory({directory,signal,onWaiting,headless,allowTestUrl});
+      return catalogRequests.run(()=>browser.read(url,options),{signal});
+    });
+    browserQueue=result.catch(()=>{});return result;
+  }
   return {
     async read(url,options) {
-      if(!browser) {
+      if(!browserRequested) {
         let response;
         for(let attempt=0;attempt<3;attempt++) {
           response=await downloadPage(url,{signal});
@@ -166,11 +183,11 @@ function createPageReader({directory,signal,onWaiting,headless=false,allowTestUr
         if(![200,403,503].includes(response.status))throw Error('O site respondeu com erro HTTP '+response.status+'.');
         if(!interactive)throw Object.assign(Error('O site exige verificação no navegador. Use Verificar com navegador para esta consulta; o estoque foi preservado.'),{code:'SITE_VERIFICATION_REQUIRED'});
         onWaiting?.('O site exige um navegador. Conclua a verificação na janela que será aberta no computador.');
-        browser=new CatalogBrowser({directory,signal,onWaiting,headless,allowTestUrl});
+        return readBrowser(url,options);
       }
-      return browser.read(url,options);
+      return readBrowser(url,options);
     },
-    async close(){await browser?.close();}
+    async close(){await browserQueue;await browser?.close();}
   };
 }
 async function downloadImage(value,{signal}={}) {

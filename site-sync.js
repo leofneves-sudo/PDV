@@ -76,8 +76,13 @@ function createScheduler({importer,notify=()=>{},imageLoader=downloadImage,clock
     return actor;
   }
   async function apply(job,snapshot,versions,signal) {
-    const plans=[];const result={total:snapshot.rows.length,created:0,updated:0,baselines:0,skipped:0,conflicts:0,issues:[],changes:[]};
+    const plans=[];const result={total:snapshot.rows.length,created:0,updated:0,stock_updated:0,price_updated:0,baselines:0,skipped:0,conflicts:0,issues:[],changes:[]};
     const issue=(row,message)=>{result.conflicts++;if(result.issues.length<100)result.issues.push({name:String(row.name).slice(0,120),message:String(message).slice(0,800)});};
+    function attempt(field,action) {
+      const point='site_sync_'+field;run('SAVEPOINT '+point);
+      try {const value=action();run('RELEASE '+point);return {ok:true,...value};}
+      catch(error){run('ROLLBACK TO '+point);run('RELEASE '+point);return {ok:false,error:error.message};}
+    }
     for(const row of snapshot.rows) {
       assertCurrent(job,signal);
       const product=existing(row);
@@ -96,40 +101,61 @@ function createScheduler({importer,notify=()=>{},imageLoader=downloadImage,clock
           const source=get('SELECT * FROM web_product_sources WHERE source_key=?',row.key);
           if((source?.observation_version ?? 0)!==(versions.get(row.key) ?? 0))throw Error('A origem foi atualizada durante a leitura. Aguarde a próxima consulta.');
           if(!product && !job.create_new){result.skipped++;run('RELEASE site_sync_item');continue;}
-          if(row.stock==null)throw Error(row.warnings?.at(-1) || 'O site não informou um estoque inequívoco; o saldo do PDV foi preservado.');
-          integer(row.stock,'Estoque do site',0,1000000);
-          let created=false,updated=false,baseline=false,change;
+          let created=false,stockChanged=false,priceChanged=false,baseline=false,stockAccepted=false,priceAccepted=false,change;
+          const problems=[];
           if(!product) {
+            if(row.stock==null)throw Error(row.warnings?.at(-1) || 'O site não informou um estoque inequívoco para o produto novo.');
+            integer(row.stock,'Estoque do site',0,1000000);
             const body={code:row.code,name:row.name,category:row.category || job.category,price:integer(row.price,'Preço do produto novo'),stock:row.stock,cost:null,minimum:0,active:true};
             if(image)body.image=image;
             for(const field of ['game','collection','collector_number','language','condition','rarity','foil'])if(row[field]!=null)body[field]=row[field];
-            product=ops.saveProduct(actor,body);created=true;
-            change={name:product.name,kind:'created',before:0,after:product.stock,site_before:null,site_after:row.stock};
+            product=ops.saveProduct(actor,body);created=true;stockAccepted=true;priceAccepted=true;
+            change={name:product.name,kind:'created',before:0,after:product.stock,site_before:null,site_after:row.stock,price_before:null,price_after:product.price};
           } else {
             product=get(`${ops.catalog} WHERE p.id=?`,product.id);
             if(!product.active)throw Error('Produto inativo no PDV; a rotina não altera nem reativa esse cadastro.');
-            if(source?.last_stock==null)baseline=true;
-            else {
+            const stock=attempt('stock',()=>{
+              if(row.stock==null)throw Error(row.warnings?.at(-1) || 'Quantidade não identificada no site; o estoque atual foi mantido.');
+              integer(row.stock,'Estoque do site',0,1000000);
+              if(source?.last_stock==null)return {baseline:true,changed:false,after:product.stock};
               const delta=row.stock-source.last_stock,target=product.stock+delta;
               if(target<0)throw Error('A mudança do site deixaria o estoque negativo. Confira as vendas e o saldo físico.');
               if(target<product.reserved)throw Error('A mudança do site deixaria o estoque abaixo das reservas em comandas.');
               if(delta>0)ops.assertSaleable(product);
               if(delta) {
-                ops.stockMove(actor,product,delta,'Sincronização automática do site: '+job.name,'site_sync',null,{reference:job.id});updated=true;
-                change={name:product.name,kind:'updated',before:product.stock,after:target,site_before:source.last_stock,site_after:row.stock};
+                ops.stockMove(actor,product,delta,'Sincronização automática do site: '+job.name,'site_sync',null,{reference:job.id});
               }
-            }
+              return {baseline:false,changed:delta!==0,after:target};
+            });
+            const price=attempt('price',()=>{
+              if(row.price==null)throw Error('Preço não identificado no site; o preço de venda atual foi mantido.');
+              integer(row.price,'Preço de venda do site');
+              if(row.price!==product.price)ops.saveProduct(actor,{code:product.code,name:product.name,category:product.category,barcode:product.barcode,
+                expires_on:product.expires_on,price:row.price,cost:product.cost,minimum:product.minimum,active:!!product.active,
+                reason:'Sincronização automática de preço do site: '+job.name},product.id);
+              return {changed:row.price!==product.price,after:row.price};
+            });
+            stockAccepted=stock.ok;priceAccepted=price.ok;stockChanged=stock.ok && stock.changed;priceChanged=price.ok && price.changed;baseline=stock.ok && stock.baseline;
+            if(!stock.ok)problems.push('Estoque: '+stock.error);
+            if(!price.ok)problems.push('Preço: '+price.error);
+            if(stockChanged || priceChanged)change={name:product.name,kind:'updated',before:product.stock,after:stock.ok?stock.after:product.stock,
+              site_before:source?.last_stock ?? null,site_after:row.stock ?? null,price_before:product.price,price_after:price.ok?price.after:product.price};
           }
-          run(`INSERT INTO web_product_sources(source_key,product_id,source_url,imported_at,last_stock,observed_at,observation_version) VALUES(?,?,?,?,?,?,1)
-            ON CONFLICT(source_key) DO UPDATE SET last_stock=excluded.last_stock,observed_at=excluded.observed_at,observation_version=web_product_sources.observation_version+1`,
-            row.key,product.id,row.url,now(),row.stock,stamp());
-          run('INSERT OR IGNORE INTO site_sync_members(job_id,source_key) VALUES(?,?)',job.id,row.key);
+          if(stockAccepted || priceAccepted) {
+            run(`INSERT INTO web_product_sources(source_key,product_id,source_url,imported_at,last_stock,observed_at,observation_version) VALUES(?,?,?,?,?,?,1)
+              ON CONFLICT(source_key) DO UPDATE SET last_stock=excluded.last_stock,observed_at=excluded.observed_at,observation_version=web_product_sources.observation_version+1`,
+              row.key,product.id,row.url,now(),stockAccepted?row.stock:source?.last_stock ?? null,stockAccepted?stamp():source?.observed_at ?? null);
+            run('INSERT OR IGNORE INTO site_sync_members(job_id,source_key) VALUES(?,?)',job.id,row.key);
+          }
           run('RELEASE site_sync_item');
-          if(created)result.created++;else if(updated)result.updated++;else if(baseline)result.baselines++;else result.skipped++;
+          if(created)result.created++;else if(stockChanged || priceChanged)result.updated++;else if(!baseline && !problems.length)result.skipped++;
+          if(stockChanged)result.stock_updated++;if(priceChanged)result.price_updated++;if(baseline)result.baselines++;
+          if(problems.length)issue(row,problems.join(' '));
           if(change && result.changes.length<100)result.changes.push(change);
         } catch(error) {run('ROLLBACK TO site_sync_item');run('RELEASE site_sync_item');issue(row,error.message);}
       }
-      audit(actor,'site_sync.executado','site_sync',job.id,null,{total:result.total,created:result.created,updated:result.updated,baselines:result.baselines,skipped:result.skipped,conflicts:result.conflicts},'Sincronização por diferenças do site; movimentos locais preservados');
+      audit(actor,'site_sync.executado','site_sync',job.id,null,{total:result.total,created:result.created,updated:result.updated,stock_updated:result.stock_updated,price_updated:result.price_updated,
+        baselines:result.baselines,skipped:result.skipped,conflicts:result.conflicts},'Sincronização de preços e diferenças de estoque do site; movimentos locais preservados');
     });
     return {...result,warnings:snapshot.warnings};
   }
@@ -152,7 +178,7 @@ function createScheduler({importer,notify=()=>{},imageLoader=downloadImage,clock
         if(snapshot.status!=='ready' || !snapshot.complete)throw Error('A leitura do site está incompleta. O estoque foi preservado.');
         result=await apply(job,snapshot,versions,controller.signal);
         status=result.conflicts || result.warnings?.length?'warning':'success';
-        message=`${result.created} novo(s), ${result.updated} estoque(s) atualizado(s), ${result.baselines} base(s) registrada(s), ${result.conflicts} pendência(s).`;
+        message=`${result.created} novo(s), ${result.stock_updated} estoque(s) e ${result.price_updated} preço(s) atualizado(s), ${result.baselines} base(s) registrada(s), ${result.conflicts} pendência(s).`;
       } catch(error) {
         status=closing?'interrupted':controller.signal.aborted?'cancelled':error.status===409?'deferred':'error';message=error.message;
       } finally {clearTimeout(deadline);}

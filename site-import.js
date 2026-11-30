@@ -31,7 +31,7 @@ function validateRow(row,edit={},category) {
   return {name,category:group,price,stock,expires_on};
 }
 function createController({readerFactory=createPageReader,imageLoader=downloadImage,notify=()=>{},directory,
-  maxRows=MAX_ROWS,maxPages=MAX_PAGES,detailDelayMs=2000,readerOptions={}}={}) {
+  maxRows=MAX_ROWS,maxPages=MAX_PAGES,detailDelayMs=0,detailConcurrency=2,readerOptions={}}={}) {
   const jobs=new Map();
   const profile=resolve(directory || join(file===':memory:'?'test-output':dirname(file),'site-import','browser-profile'));
   function publish(job,status,message) {
@@ -98,10 +98,12 @@ function createController({readerFactory=createPageReader,imageLoader=downloadIm
       const key=url.href,group=groups.get(key) || {url:row.url,rows:[]};group.rows.push(row);groups.set(key,group);
     }
     job.detailProgress.total=groups.size;
-    for(const group of groups.values()) {
+    const pending=[...groups.values()];
+    let cursor=0,failure;
+    async function consult(group,index) {
       current(job);job.controller.signal.throwIfAborted();
       const progress=job.detailProgress;
-      publish(job,'collecting','Consultando produto '+(progress.read+1)+' de '+progress.total+': '+group.rows[0].name);
+      publish(job,'collecting','Consultando produto '+(index+1)+' de '+progress.total+': '+group.rows[0].name);
       let parsed,error;
       try {
         const html=await reader.read(group.url,{defaultCategory:job.category,productDetails:true});
@@ -127,9 +129,20 @@ function createController({readerFactory=createPageReader,imageLoader=downloadIm
             'A página individual não identificou uma única versão correspondente; confira preço e estoque.');
         }
       }
-      progress.read++;notify(job.owner,job.id);
-      if(progress.read<progress.total)await delay(detailDelayMs,undefined,{signal:job.controller.signal});
+      progress.read++;
+      publish(job,'collecting','Páginas de produtos consultadas: '+progress.read+' de '+progress.total+'.');
     }
+    const concurrency=Number.isInteger(detailConcurrency)?Math.max(1,Math.min(2,detailConcurrency)):2;
+    await Promise.all(Array.from({length:Math.min(concurrency,pending.length)},async()=>{
+      while(!failure) {
+        const index=cursor++;if(index>=pending.length)return;
+        try {
+          await consult(pending[index],index);
+          if(detailDelayMs>0 && cursor<pending.length)await delay(detailDelayMs,undefined,{signal:job.controller.signal});
+        } catch(error){failure ||= error;return;}
+      }
+    }));
+    if(failure)throw failure;
     if(job.detailProgress.failed)job.warnings.push(job.detailProgress.failed+' produto(s) ainda precisam de conferência manual de preço ou estoque.');
   }
   async function collect(job,detailsOnly=false) {

@@ -1,4 +1,4 @@
-import {h,btn,header,empty,lab,input,dt,num} from './ui.js';
+import {h,btn,header,empty,lab,input,dt,num,money} from './ui.js';
 const fresh=()=>({name:'',url:'',category:'Produtos Liga',interval_minutes:'30',enabled:true,create_new:true});
 const draft=state=>state.siteSync ||= {form:fresh(),editId:null,jobs:[],runs:[],running:null,defaultUrl:'',saving:false};
 const labels={idle:'Aguardando',queued:'Na fila',paused:'Pausado',running:'Consultando',success:'Em dia',warning:'Com pendências',error:'Falha na consulta',interrupted:'Interrompido',cancelled:'Cancelado',deferred:'Aguardando o leitor'};
@@ -12,10 +12,10 @@ export async function load(ctx) {
 }
 export function page(state) {
   const d=draft(state),form=d.form;
-  return `${header('Sincronização do site','O servidor consulta os links nos intervalos definidos e aplica as diferenças de estoque automaticamente.')}
+  return `${header('Sincronização do site','O servidor consulta os links nos intervalos definidos, atualiza os preços e aplica as diferenças de estoque automaticamente.')}
     <section class="panel site-import-panel"><h2>Vendas do PDV são preservadas</h2>
-      <p class="site-import-note">Se o site continuar com 10 unidades e o PDV vender 2, o saldo do PDV continua em 8. Se depois o site cair de 10 para 9, o PDV desconta mais 1. Preços, custos, validade e demais dados dos produtos existentes são mantidos.</p>
-      <p class="site-import-note">Na primeira consulta de um produto existente sem referência anterior, o sistema registra a quantidade do site sem alterar o saldo do PDV. Itens que desaparecem da listagem continuam sendo consultados pelo link individual; ausência ou erro nunca significam estoque zero.</p>
+      <p class="site-import-note">Se o site continuar com 10 unidades e o PDV vender 2, o saldo do PDV continua em 8. Se depois o site cair de 10 para 9, o PDV desconta mais 1. O preço de venda acompanha o valor identificado no site. Custos, validade e demais dados dos produtos existentes são mantidos.</p>
+      <p class="site-import-note">Na primeira consulta de um produto existente sem referência anterior, o sistema registra a quantidade do site sem alterar o saldo do PDV; o preço já é atualizado quando identificado. Os valores dos itens já lançados em comandas são mantidos. Itens que desaparecem da listagem continuam sendo consultados pelo link individual; ausência ou erro nunca significam estoque zero.</p>
       <p class="site-import-note">Mantenha o computador e o servidor do PDV ligados, com acesso à internet. As consultas continuam com o navegador fechado. Reservas em comandas e saldos negativos geram pendências para conferência.</p></section>
     <section class="panel site-import-panel"><h2>${d.editId?'Editar link':'Adicionar link'}</h2>
       <form data-form="site-sync-save" class="site-import-form">
@@ -44,8 +44,8 @@ export function page(state) {
     <section class="panel site-import-panel"><h2>Histórico das últimas consultas</h2>
       ${d.runs.length?d.runs.map(run=>`<details class="site-sync-history"><summary><span>${h(run.job_name)} · ${dt(run.started_at)}</span>${status(run.status)}</summary>
         <p>${h(run.message)}</p><p class="site-import-note">${num(run.total)} produto(s) · ${num(run.created)} novo(s) · ${num(run.updated)} atualizado(s) · ${num(run.baselines)} referência(s) inicial(is) · ${num(run.conflicts)} pendência(s).</p>
-        ${run.report.changes?.length?`<div class="table-scroll"><table><thead><tr><th>Produto</th><th>PDV antes</th><th>PDV depois</th><th>Site antes</th><th>Site depois</th></tr></thead><tbody>
-          ${run.report.changes.map(change=>`<tr><td>${h(change.name)}</td><td>${num(change.before)}</td><td>${num(change.after)}</td><td>${change.site_before==null?'Novo':num(change.site_before)}</td><td>${num(change.site_after)}</td></tr>`).join('')}</tbody></table></div>`:''}
+        ${run.report.changes?.length?`<div class="table-scroll"><table><thead><tr><th>Produto</th><th>PDV antes</th><th>PDV depois</th><th>Site antes</th><th>Site depois</th><th>Preço antes</th><th>Preço depois</th></tr></thead><tbody>
+          ${run.report.changes.map(change=>`<tr><td>${h(change.name)}</td><td>${num(change.before)}</td><td>${num(change.after)}</td><td>${change.site_before==null?change.kind==='created'?'Novo':'—':num(change.site_before)}</td><td>${change.site_after==null?'—':num(change.site_after)}</td><td>${change.price_before==null?'—':money(change.price_before)}</td><td>${change.price_after==null?'—':money(change.price_after)}</td></tr>`).join('')}</tbody></table></div>`:''}
         ${run.report.issues?.length?`<ul class="site-sync-issues">${run.report.issues.map(issue=>`<li><strong>${h(issue.name)}:</strong> ${h(issue.message)}</li>`).join('')}</ul>`:''}
         ${run.report.warnings?.map(message=>`<p class="site-import-note">${h(message)}</p>`).join('') || ''}
       </details>`).join(''):empty('clock','Nenhuma consulta realizada','Os resultados serão registrados aqui e na auditoria do PDV.')}

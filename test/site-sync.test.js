@@ -41,7 +41,7 @@ test('sincronização preserva vendas do PDV e aplica somente a diferença obser
   f.values[0].stock=9;result=await f.again();assert.equal(f.product().stock,7);assert.equal(result.updated,1);
   assert.equal(f.source().last_stock,9);
   f.values[0].stock=12;f.values[0].price=9900;await f.again();
-  assert.equal(f.product().stock,10);assert.equal(f.product().price,1500);
+  assert.equal(f.product().stock,10);assert.equal(f.product().price,9900);
   await f.again();assert.equal(f.product().stock,10);
   assert.equal(get("SELECT COUNT(*) n FROM stock_moves WHERE product_id=? AND kind='site_sync'",f.product().id).n,2);
 });
@@ -49,9 +49,9 @@ test('sincronização preserva vendas do PDV e aplica somente a diferença obser
 test('primeira leitura de cadastro antigo registra referência sem sobrescrever o estoque local',async t=>{
   const f=setup(t);
   const product=ops.saveProduct(actor,{code:f.values[0].code,name:'Cadastro local',category:'Cartas',price:2000,cost:700,stock:7,minimum:2,active:true});
-  const result=await f.scheduler.tick();assert.equal(result.baselines,1);assert.equal(f.product().stock,7);
+  const result=await f.scheduler.tick();assert.equal(result.baselines,1);assert.equal(result.price_updated,1);assert.equal(f.product().stock,7);
   f.values[0].stock=11;await f.again();assert.equal(f.product().stock,8);
-  assert.equal(f.product().cost,700);assert.equal(f.product().minimum,2);assert.equal(f.product().price,2000);assert.equal(f.product().name,'Cadastro local');
+  assert.equal(f.product().cost,700);assert.equal(f.product().minimum,2);assert.equal(f.product().price,1500);assert.equal(f.product().name,'Cadastro local');
   assert.equal(get('SELECT stock_value FROM products WHERE id=?',product.id).stock_value,5600);
 });
 
@@ -184,4 +184,53 @@ test('varredura reutiliza páginas individuais de produtos que saíram de uma li
   const result=await importer.scan(user,{url:DEFAULT_URL},{trackedRows:values});
   assert.equal(result.complete,true);assert.equal(result.rows.length,1);assert.equal(result.rows[0].stock,0);assert.equal(result.rows[0].key,values[0].key);
   assert.equal(visits.length,2);
+});
+
+test('preço é atualizado mesmo sem mudança de quantidade, com histórico e auditoria sem duplicar movimentações',async t=>{
+  const f=setup(t);await f.scheduler.tick();
+  ops.stockMove(actor,f.product(),-2,'Venda local fictícia','sale');
+  f.values[0].price=2550;const result=await f.again();
+  assert.equal(result.updated,1);assert.equal(result.price_updated,1);assert.equal(result.stock_updated,0);
+  assert.equal(f.product().price,2550);assert.equal(f.product().stock,8);
+  assert.equal(get("SELECT COUNT(*) n FROM stock_moves WHERE product_id=? AND kind='site_sync'",f.product().id).n,0);
+  assert.deepEqual([result.changes[0].price_before,result.changes[0].price_after],[1500,2550]);
+  const audit=get("SELECT * FROM audit WHERE action='produto.alterado' AND entity_id=? ORDER BY id DESC LIMIT 1",f.product().id);
+  assert.equal(JSON.parse(audit.before).price,1500);assert.equal(JSON.parse(audit.after).price,2550);
+  const repeated=await f.again();assert.equal(repeated.updated,0);assert.equal(repeated.price_updated,0);
+});
+
+test('preço e quantidade ausentes geram pendências independentes, preservando o campo desconhecido e aceitando preço zero explícito',async t=>{
+  const f=setup(t);await f.scheduler.tick();
+  f.values[0].stock=null;f.values[0].price=2550;
+  let result=await f.again();assert.equal(result.conflicts,1);assert.equal(result.price_updated,1);assert.equal(result.stock_updated,0);
+  assert.equal(f.product().stock,10);assert.equal(f.product().price,2550);assert.equal(f.source().last_stock,10);
+  f.values[0].stock=9;f.values[0].price=null;
+  result=await f.again();assert.equal(result.conflicts,1);assert.equal(result.stock_updated,1);assert.equal(result.price_updated,0);
+  assert.equal(f.product().stock,9);assert.equal(f.product().price,2550);assert.equal(f.source().last_stock,9);
+  f.values[0].price=0;result=await f.again();assert.equal(result.price_updated,1);assert.equal(f.product().price,0);
+});
+
+test('conflito de reservas não bloqueia preço válido nem altera os valores dos itens já lançados nas comandas',async t=>{
+  const f=setup(t);await f.scheduler.tick();
+  const live=findSession(sha(session(user)));
+  const cards=ops.createCards(live,{start:++serial,count:2});serial++;
+  for(const card of cards)ops.grantCard(live.session_id,card.id);
+  const first=ops.openOrder(live,cards[0].id).order;
+  ops.orderItem(live,first.id,{product:f.product().id,action:'delta',delta:8});
+  f.values[0].stock=7;f.values[0].price=2500;
+  const result=await f.again();assert.equal(result.conflicts,1);assert.equal(result.price_updated,1);assert.equal(result.stock_updated,0);
+  assert.equal(f.product().stock,10);assert.equal(f.source().last_stock,10);assert.equal(f.product().price,2500);
+  const item=get('SELECT price,quantity FROM items WHERE order_id=?',first.id);assert.equal(item.price,1500);assert.equal(item.quantity,8);
+  const second=ops.openOrder(live,cards[1].id).order;ops.orderItem(live,second.id,{product:f.product().id,action:'delta',delta:1});
+  assert.equal(get('SELECT price FROM items WHERE order_id=?',second.id).price,2500);
+  ops.cancel(live,first.id,{reason:'Fim do teste de preços'});ops.cancel(live,second.id,{reason:'Fim do teste de preços'});
+});
+
+test('sincronizar preço preserva custo, valor do estoque, código de barras, foto, validade e versões do cadastro',async t=>{
+  const f=setup(t);await f.scheduler.tick();
+  ops.saveProduct(actor,{code:f.product().code,name:'Nome local',category:'Cartas',barcode:'sync-bar-'+serial,price:2200,cost:700,stock:10,minimum:3,active:true,
+    image:picture,expires_on:'2030-12-31',game:'Magic',collection:'Coleção local',language:'Inglês',condition:'NM',foil:true,reason:'Preparação do teste de preservação'},f.product().id);
+  const before=f.product();const result=await f.again();const after=f.product();
+  assert.equal(result.price_updated,1);assert.equal(after.price,1500);
+  for(const key of ['name','category','barcode','cost','stock','stock_value','minimum','active','image','image_hash','expires_on','game','collection','language','condition','foil'])assert.equal(after[key],before[key],key);
 });

@@ -351,3 +351,54 @@ test('limite de acessos persistente interrompe a análise sem declarar um catál
   assert.equal(preview.status,'error');assert.equal(preview.complete,false);
   await controller.close();
 });
+
+test('duas páginas são consultadas em paralelo e respostas fora de ordem preenchem o produto correto',async()=>{
+  let active=0,maximum=0,closedAt=-1;
+  const ids=[3801,3802,3803,3804],finished=[];
+  const controller=createController({readerFactory:()=>({async read(url){
+    const target=new URL(url);if(target.searchParams.get('view')==='ecom/itens')return html(ids.map(id=>card({id,price:'',stock:''})).join(''));
+    const id=Number(target.searchParams.get('card'));active++;maximum=Math.max(maximum,active);
+    try {await delay(id===3801?40:5);finished.push(id);return detail({offers:[{price:'R$ '+(id-3800)+',50',stock:String(id-3800)}]});}finally{active--;}
+  },async close(){closedAt=active;}})});
+  const result=await ready(controller,controller.start(actor,{url:DEFAULT_URL}).id);
+  assert.equal(result.status,'ready');assert.equal(maximum,2);assert.equal(closedAt,0);assert.equal(finished.at(-1),3801);
+  assert.deepEqual(result.rows.map(row=>[row.price,row.stock]),[[150,1],[250,2],[350,3],[450,4]]);
+  assert.deepEqual(result.detailProgress,{total:4,read:4,completed:4,failed:0});
+  await controller.close();
+});
+
+test('falha definitiva aguarda a outra consulta terminar e não inicia produtos restantes nem libera uma prévia parcial',async()=>{
+  let active=0,reads=0,closedAt=-1;
+  const controller=createController({readerFactory:()=>({async read(url){
+    const target=new URL(url);if(target.searchParams.get('view')==='ecom/itens')return html([3901,3902,3903,3904].map(id=>card({id,price:'',stock:''})).join(''));
+    active++;reads++;
+    try {
+      await delay(target.searchParams.get('card')==='3901'?5:25);
+      if(target.searchParams.get('card')==='3901')throw Object.assign(Error('Limite definitivo'),{code:'SITE_RATE_LIMIT'});
+      return detail();
+    }finally{active--;}
+  },async close(){closedAt=active;}})});
+  const result=await ready(controller,controller.start(actor,{url:DEFAULT_URL}).id);
+  assert.equal(result.status,'error');assert.equal(result.complete,false);assert.equal(reads,2);assert.equal(closedAt,0);
+  await controller.close();
+});
+
+test('cancelamento interrompe as duas consultas em andamento sem continuar o lote',async()=>{
+  let active=0,reads=0,started;const reading=new Promise(resolve=>started=resolve);
+  const controller=createController({readerFactory:({signal})=>({async read(url){
+    if(new URL(url).searchParams.get('view')==='ecom/itens')return html([4001,4002,4003].map(id=>card({id,price:'',stock:''})).join(''));
+    active++;reads++;if(active===2)started();
+    try{await delay(10000,undefined,{signal});return detail();}finally{active--;}
+  },async close(){assert.equal(active,0);}})});
+  const job=controller.start(actor,{url:DEFAULT_URL});await reading;controller.cancel(actor,job.id);await controller.close();
+  assert.equal(reads,2);assert.equal(controller.status(actor,job.id).status,'cancelled');
+});
+
+test('verificação no navegador usa uma única janela e serializa a navegação mesmo com solicitações paralelas',async()=>{
+  let created=0,active=0,maximum=0,closed=0;
+  const reader=createPageReader({downloadPage:async url=>({status:403,headers:{'content-type':'text/html'},body:Buffer.from('<title>Just a moment...</title>'),url}),
+    browserFactory:()=>{created++;return {async read(url){active++;maximum=Math.max(maximum,active);try{await delay(5);return url;}finally{active--;}},async close(){closed++;}};}});
+  const urls=[detailUrl(4101),detailUrl(4102)];
+  assert.deepEqual(await Promise.all(urls.map(url=>reader.read(url,{productDetails:true}))),urls);
+  await reader.close();assert.equal(created,1);assert.equal(maximum,1);assert.equal(closed,1);
+});

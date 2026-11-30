@@ -334,7 +334,9 @@ A importação é pontual. Ela não envia vendas do PDV para o site nem mantém 
 
 Se a leitura pelo link não for liberada, abra **Usar um arquivo HTML salvo da página**, selecione o arquivo da listagem depois que os produtos estiverem visíveis e clique em **Analisar HTML**. Mantenha o link da origem preenchido acima. O limite desse arquivo é de 1 MB; esse modo lê a listagem do arquivo e avisa quando há outras páginas. Com **Buscar preço e estoque nas páginas dos produtos** marcado, ele também acessa os links individuais para completar os campos ausentes. Desmarque essa opção para analisar apenas o arquivo, sem consultar o site. Scripts do HTML não são executados dentro do PDV.
 
-As consultas individuais são sequenciais, com intervalo de dois segundos entre produtos. O mesmo link é consultado uma vez por análise, mesmo que a listagem contenha várias versões dele. Se o site responder com limite de acessos (HTTP 429), o leitor aguarda o prazo informado pelo site, ou um minuto quando não houver prazo, e tenta novamente até duas vezes. O andamento informa a espera. Se o bloqueio persistir, a análise é interrompida e deve ser refeita mais tarde. Erros isolados de uma página deixam avisos nos produtos afetados e não impedem a consulta dos demais. **Cancelar análise** interrompe também essa etapa.
+As páginas individuais são consultadas em até duas requisições paralelas, sem acrescentar uma pausa fixa depois de cada produto. Uma fila compartilhada controla os acessos à loja: permite uma pequena sequência inicial de até quatro consultas, repõe o orçamento gradualmente e limita os inícios a 14 em qualquer janela de 30 segundos, com no mínimo 250 ms entre eles. Assim, listas curtas terminam mais rápido; catálogos maiores ainda podem aguardar o orçamento ou a resposta do site. O mesmo link é consultado uma vez por análise, mesmo que a listagem contenha várias versões dele. Os dados de estoque são lidos novamente em cada análise, sem reaproveitar um saldo antigo para aparentar rapidez.
+
+Se o site responder com limite de acessos (HTTP 429), a espera é compartilhada pela fila. O leitor respeita o prazo informado pelo site, ou um minuto quando não houver prazo, e tenta novamente até duas vezes. O andamento informa a espera. Se o bloqueio persistir, a análise é interrompida e deve ser refeita mais tarde. Quando a loja exige navegador, a navegação continua em uma única janela e uma página por vez, para não misturar informações de produtos. Erros isolados deixam avisos nos itens afetados. **Cancelar análise** interrompe também as consultas paralelas e as esperas na fila; uma falha definitiva não libera uma prévia parcial.
 
 Cada análise aceita até 10 mil produtos e 200 páginas, com limite de quinze minutos para a navegação. Se o site repetir páginas, ultrapassar os limites ou alterar filtros durante um redirecionamento, o resultado incompleto não é liberado para importação. Refine os filtros do link e tente novamente.
 
@@ -342,7 +344,7 @@ A gravação ocorre em lotes de até 100 produtos. Um lote inválido não é gra
 
 Prévia e seleção pertencem à sessão do administrador. Se sair da conta ou reiniciar o servidor, faça uma nova análise. Os produtos já cadastrados e o vínculo com a origem permanecem no banco. Para abrir o navegador de importação em uma instalação fora dos caminhos usuais, configure `PDV_IMPORT_BROWSER` no servidor com o caminho completo de Chrome, Edge ou Brave.
 
-## Sincronização automática do estoque com a Liga
+## Sincronização automática de estoque e preços com a Liga
 
 Abra **Administração → Sincronização do site**, ou clique em **Sincronização automática** na tela de importação. Essa rotina local consulta os links no servidor do PDV, sem usar uma IA externa e sem enviar os dados de vendas da loja.
 
@@ -366,11 +368,17 @@ Como as vendas feitas no PDV não baixam o site, a rotina aplica a diferença en
 
 As importações manuais confirmadas registram a quantidade observada no site como referência. Para cadastros anteriores a essa atualização ou sem referência conhecida, a primeira consulta automática apenas registra a quantidade externa: **o saldo atual do PDV é preservado**. As diferenças passam a ser aplicadas nas consultas seguintes. A referência é compartilhada entre links sobrepostos, evitando repetir a mesma entrada ou baixa.
 
-As alterações usam as movimentações de estoque e a auditoria normais do PDV, incluindo os cálculos de custo do saldo. Vendas e ajustes locais ocorridos durante a leitura são considerados no saldo usado para aplicar a diferença. Preço de venda, nome, categoria, custo unitário, estoque mínimo, código de barras, foto, validade e status de produtos existentes são preservados. Produtos novos usam preço e quantidade identificados no site, e a foto disponível é copiada quando possível. Produtos de alimentação ou bebidas continuam exigindo validade cadastrada em **Produtos**.
+As alterações usam as movimentações de estoque e a auditoria normais do PDV, incluindo os cálculos de custo do saldo. Vendas e ajustes locais ocorridos durante a leitura são considerados no saldo usado para aplicar a diferença. Nome, categoria, custo unitário, estoque mínimo, código de barras, foto, validade e status de produtos existentes são preservados. Produtos novos usam preço e quantidade identificados no site, e a foto disponível é copiada quando possível. Produtos de alimentação ou bebidas continuam exigindo validade cadastrada em **Produtos**.
+
+O **preço de venda** dos produtos existentes acompanha o valor identificado no site, inclusive na primeira consulta e quando a quantidade não mudou. Por exemplo, se o site informa R$ 25,50 e o PDV está com R$ 20,00, o preço passa para R$ 25,50. O preço é atualizado diretamente; somente o estoque usa a regra de diferenças entre leituras. Isso vale também para os links já salvos e ativados.
+
+Os valores de itens já lançados em comandas são mantidos. Novos produtos adicionados a uma comanda usam o preço atual do cadastro. Uma mudança de preço não altera o custo do estoque e não cria uma entrada ou saída fictícia de unidades. Cada alteração fica na auditoria e no histórico da sincronização, com preço anterior e novo.
 
 ### Pendências, execução e reinício
 
 Se uma mudança externa deixaria o saldo negativo ou abaixo de reservas em comandas, o produto fica com uma pendência no histórico. Essa diferença não é considerada aplicada: após conferir as vendas, as reservas e o saldo físico, a próxima leitura pode tentar novamente. Produtos inativos não são reativados. Entradas em produtos vencidos ou sem validade obrigatória são bloqueadas.
+
+Preço e estoque de produtos existentes são tratados de forma independente. Se o preço não for identificado, o valor atual é mantido e o estoque válido ainda pode ser atualizado. Se a quantidade estiver ausente ou conflitar com reservas, o preço válido ainda pode ser atualizado. O histórico sinaliza a pendência e a referência de estoque só avança quando a quantidade puder ser aceita. Um zero explicitamente publicado no site é tratado como um valor válido; campo ausente não vira zero.
 
 Produtos já acompanhados que somem de uma listagem filtrada por disponibilidade continuam sendo consultados por seus links individuais. O estoque só é reduzido a partir de uma quantidade explícita: ausência de um produto, falha HTTP, página bloqueada ou dado ambíguo não significam saldo zero. Uma listagem vazia reconhecida permite consultar os itens já acompanhados; uma página desconhecida ou uma paginação incompleta não é aplicada.
 
@@ -380,7 +388,7 @@ O computador e o servidor do PDV precisam estar ligados e ter acesso à internet
 
 Consultas agendadas não abrem janelas do navegador. Se o site exigir verificação de acesso, a rotina informa a falha ou pendência e preserva os saldos que não puder ler. Use **Verificar com navegador** para iniciar uma consulta com a janela de verificação no computador. Essa ação não garante que o site liberará futuras consultas automáticas. Limites de acessos são respeitados com espera e novas tentativas.
 
-O histórico mostra as últimas 20 consultas, com produtos novos, referências iniciais, diferenças aplicadas e pendências. As alterações e as configurações também ficam na auditoria. Fotos ou informações ausentes de um produto não são inventadas; produtos novos incompletos ficam pendentes para conferência.
+O histórico mostra as últimas 20 consultas, com produtos novos, referências iniciais, diferenças de estoque, preços anteriores e novos e pendências. As alterações e as configurações também ficam na auditoria. Fotos ou informações ausentes de um produto não são inventadas; produtos novos incompletos ficam pendentes para conferência.
 
 
 ## Atualização operacional
@@ -488,7 +496,7 @@ Para validar a configuração e a execução da sincronização automática com 
 npm run test:site-sync
 ```
 
-Essa verificação cobre os links salvos, o intervalo, a consulta automática, o histórico, a preservação das vendas locais, a pausa, a remoção de acompanhamentos, permissões e telas de 320 a 1366 px. A suíte `npm test` cobre também o temporizador, retomada após reinício, referências compartilhadas entre links, produto ausente da listagem, reservas, estoque negativo, falhas de leitura e cancelamento durante uma consulta.
+Essa verificação cobre os links salvos, o intervalo, a consulta automática, o histórico de estoque e preços, a preservação das vendas locais, a pausa, a remoção de acompanhamentos, permissões e telas de 320 a 1366 px. A suíte `npm test` cobre também o temporizador, retomada após reinício, referências compartilhadas entre links, produto ausente da listagem, reservas, estoque negativo, atualização só de preço, preservação dos valores em comandas, falhas de leitura e cancelamento durante uma consulta.
 
 O teste de atendimento responsivo usa banco em memória, contas fictícias e um perfil separado do navegador. Verifica inclusão e edição de produtos, troca de comandas, busca, sincronização com o caixa, queda e recuperação de conexão e 12 resoluções entre 320 e 1366 px. Salva capturas e o resultado em `test-output/mobile/`. Para outro caminho de navegador, defina `PDV_TEST_BROWSER` com o executável. A emulação não substitui a conferência da câmera e do teclado nos aparelhos reais.
 
